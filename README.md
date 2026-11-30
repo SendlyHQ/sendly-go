@@ -2105,6 +2105,12 @@ alongside the SDK import.
 call, err := client.Calls.Create(ctx, &sendly.CreateCallRequest{
     To:      "+15125550123",
     AgentID: "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b",
+    // Required: your attestation that the person agreed to be called.
+    Consent: &sendly.CallConsent{
+        Type:       sendly.CallConsentPriorExpressWritten,
+        CapturedAt: "2026-11-02T15:04:05Z",
+        Source:     "Booking form",
+    },
     From:    "+15125550100", // optional when exactly one number has voice on
     Context: "You are calling Jordan to confirm the 3pm appointment on Tuesday.",
     Metadata: map[string]string{"crmId": "lead_8812"},

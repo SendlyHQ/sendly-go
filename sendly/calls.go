@@ -164,6 +164,10 @@ const (
 	// CallErrorCodeAgentsUnavailable (503, *SendlyError): AI agents aren't
 	// switched on for this deployment yet.
 	CallErrorCodeAgentsUnavailable = "agents_unavailable"
+	// CallErrorCodeConsentRequired (400, *ValidationError): Consent is
+	// missing. Every call placed over the API is handled by an AI agent, so
+	// it is always required.
+	CallErrorCodeConsentRequired = "consent_required"
 	// CallErrorCodeAgentRequired (400, *ValidationError): calls placed over
 	// the API are answered by an AI agent, so AgentID is required.
 	CallErrorCodeAgentRequired = "agent_required"
@@ -344,12 +348,42 @@ type CallTranscriptLine struct {
 	AtMs int `json:"atMs"`
 }
 
+// CallConsentType is the kind of consent the person being called gave.
+type CallConsentType string
+
+const (
+	// CallConsentPriorExpressWritten is written consent, which telemarketing
+	// calls with an artificial voice need.
+	CallConsentPriorExpressWritten CallConsentType = "prior_express_written"
+	// CallConsentPriorExpress is consent that was not written, enough for
+	// calls that are not telemarketing.
+	CallConsentPriorExpress CallConsentType = "prior_express"
+)
+
+// CallConsent is your attestation that the person agreed to be called by an
+// AI agent. It is stored with the call; the API cannot check it.
+type CallConsent struct {
+	// Type is the kind of consent. Required.
+	Type CallConsentType `json:"type"`
+	// CapturedAt is when the consent was given, as an ISO 8601 timestamp
+	// such as 2026-11-02T15:04:05Z. Required; not in the future.
+	CapturedAt string `json:"capturedAt"`
+	// Source says where or how the consent was captured, such as a form URL
+	// or a CRM record id (up to 500 chars). Optional.
+	Source string `json:"source,omitempty"`
+}
+
 // CreateCallRequest is the body for CallsService.Create.
 type CreateCallRequest struct {
 	// To is the number to call, in E.164 format. US and Canada only.
 	To string `json:"to"`
 	// AgentID is the AI agent that handles the call. Required.
 	AgentID string `json:"agentId"`
+	// Consent is your attestation that the person agreed to be called.
+	// Required, because an AI agent (Sendly's or your own) handles every
+	// call placed over the API. A call without it is refused with
+	// CallErrorCodeConsentRequired (400).
+	Consent *CallConsent `json:"consent"`
 	// From is a voice-enabled number in the workspace to call from. Optional
 	// when the workspace has exactly one voice-enabled number.
 	From string `json:"from,omitempty"`
@@ -481,6 +515,9 @@ func (s *CallsService) Create(ctx context.Context, req *CreateCallRequest, opts 
 	}
 	if req.AgentID == "" {
 		return nil, &ValidationError{APIError: APIError{Message: "agentId is required"}}
+	}
+	if req.Consent == nil || req.Consent.Type == "" || req.Consent.CapturedAt == "" {
+		return nil, &ValidationError{APIError: APIError{Message: "consent with type and capturedAt is required"}}
 	}
 
 	var resp Call

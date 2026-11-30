@@ -112,6 +112,10 @@ func TestCallsCreate_Success(t *testing.T) {
 		if body["context"] != "Confirm the 3pm appointment on Tuesday." {
 			t.Errorf("unexpected context %v", body["context"])
 		}
+		consent, ok := body["consent"].(map[string]interface{})
+		if !ok || consent["type"] != "prior_express_written" || consent["capturedAt"] != "2026-11-02T15:04:05Z" || consent["source"] != "Booking form" {
+			t.Errorf("unexpected consent %v", body["consent"])
+		}
 		metadata, ok := body["metadata"].(map[string]interface{})
 		if !ok || metadata["crmId"] != "lead_8812" {
 			t.Errorf("expected metadata.crmId 'lead_8812', got %v", body["metadata"])
@@ -133,6 +137,7 @@ func TestCallsCreate_Success(t *testing.T) {
 	call, err := client.Calls.Create(ctx, &CreateCallRequest{
 		To:       "+15555550123",
 		AgentID:  "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b",
+		Consent:  testConsent,
 		From:     "+15555550188",
 		Context:  "Confirm the 3pm appointment on Tuesday.",
 		Metadata: map[string]string{"crmId": "lead_8812"},
@@ -179,11 +184,21 @@ func TestCallsCreate_Success(t *testing.T) {
 	}
 }
 
+var testConsent = &CallConsent{
+	Type:       CallConsentPriorExpressWritten,
+	CapturedAt: "2026-11-02T15:04:05Z",
+	Source:     "Booking form",
+}
+
 func TestCallsCreate_MinimalBodyOmitsOptionalKeys(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body := decodeRequestBody(t, r)
-		if len(body) != 2 {
-			t.Errorf("expected exactly to and agentId, got %v", body)
+		if len(body) != 3 {
+			t.Errorf("expected exactly to, agentId and consent, got %v", body)
+		}
+		consent, ok := body["consent"].(map[string]interface{})
+		if !ok || len(consent) != 2 {
+			t.Errorf("expected consent with type and capturedAt only, got %v", body["consent"])
 		}
 		for _, key := range []string{"from", "context", "metadata"} {
 			if _, present := body[key]; present {
@@ -199,6 +214,7 @@ func TestCallsCreate_MinimalBodyOmitsOptionalKeys(t *testing.T) {
 	if _, err := client.Calls.Create(context.Background(), &CreateCallRequest{
 		To:      "+15555550123",
 		AgentID: "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b",
+		Consent: &CallConsent{Type: CallConsentPriorExpress, CapturedAt: "2026-11-02T15:04:05Z"},
 	}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -218,6 +234,7 @@ func TestCallsCreate_CallerIdempotencyKey(t *testing.T) {
 	if _, err := client.Calls.Create(context.Background(), &CreateCallRequest{
 		To:      "+15555550123",
 		AgentID: "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b",
+		Consent: testConsent,
 	}, WithIdempotencyKey("call-lead-8812")); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -233,9 +250,15 @@ func TestCallsCreate_Validation(t *testing.T) {
 	ctx := context.Background()
 
 	cases := map[string]*CreateCallRequest{
-		"nil request":   nil,
-		"missing to":    {AgentID: "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b"},
-		"missing agent": {To: "+15555550123"},
+		"nil request":     nil,
+		"missing to":      {AgentID: "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b"},
+		"missing agent":   {To: "+15555550123", Consent: testConsent},
+		"missing consent": {To: "+15555550123", AgentID: "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b"},
+		"consent without capturedAt": {
+			To:      "+15555550123",
+			AgentID: "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b",
+			Consent: &CallConsent{Type: CallConsentPriorExpress},
+		},
 	}
 	for name, req := range cases {
 		_, err := client.Calls.Create(ctx, req)
@@ -260,6 +283,7 @@ func TestCallsCreate_InsufficientCredits(t *testing.T) {
 	_, err := client.Calls.Create(context.Background(), &CreateCallRequest{
 		To:      "+15555550123",
 		AgentID: "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b",
+		Consent: testConsent,
 	})
 	if err == nil {
 		t.Fatal("expected error, got nil")
@@ -287,6 +311,7 @@ func TestCallsCreate_E911RequiredIsSendlyErrorWithCode(t *testing.T) {
 	_, err := client.Calls.Create(context.Background(), &CreateCallRequest{
 		To:      "+15555550123",
 		AgentID: "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b",
+		Consent: testConsent,
 	})
 	if err == nil {
 		t.Fatal("expected error, got nil")
@@ -317,6 +342,7 @@ func TestCallsCreate_E911RequiredIsNotRetried(t *testing.T) {
 	_, err := client.Calls.Create(context.Background(), &CreateCallRequest{
 		To:      "+15555550123",
 		AgentID: "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b",
+		Consent: testConsent,
 	})
 	if err == nil {
 		t.Fatal("expected error, got nil")
@@ -350,6 +376,7 @@ func TestCallsCreate_VoiceNotEnabled(t *testing.T) {
 	_, err := client.Calls.Create(context.Background(), &CreateCallRequest{
 		To:      "+15555550123",
 		AgentID: "3c4d5e6f-7081-4293-a4b5-c6d7e8f90a1b",
+		Consent: testConsent,
 	})
 	if !IsNotFoundError(err) {
 		t.Fatalf("expected NotFoundError, got %T (%v)", err, err)
@@ -766,7 +793,7 @@ func TestCallsCreate_FromNumberNotSupported(t *testing.T) {
 
 	client := NewClient("test-api-key", WithBaseURL(server.URL))
 
-	_, err := client.Calls.Create(context.Background(), &CreateCallRequest{To: "+15551230001", AgentID: "agt_1", From: "+447700900000"})
+	_, err := client.Calls.Create(context.Background(), &CreateCallRequest{To: "+15551230001", AgentID: "agt_1", Consent: testConsent, From: "+447700900000"})
 	validationErr, ok := err.(*ValidationError)
 	if !ok {
 		t.Fatalf("expected *ValidationError, got %T: %v", err, err)
