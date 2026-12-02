@@ -434,6 +434,16 @@ type Call struct {
 	// workspace) or permission_removed (that person or key may no longer
 	// place calls). Anything unrecognised is reported as "ended".
 	HangupClass *string `json:"hangupClass"`
+	// EndReason is how the call ended on the phone network, nil while it is
+	// live: completed, busy, declined, no_answer, unavailable, invalid_number,
+	// blocked (refused by the called party's phone company, usually as
+	// suspected spam), rejected, network_error, cancelled, not_placed or ended.
+	// More values may be added.
+	EndReason *string `json:"endReason"`
+	// SipCode is the phone network's final response code when an outgoing call
+	// was not answered, such as 486, 480 or 608. Nil while live, once
+	// answered, or when none was received.
+	SipCode *int `json:"sipCode"`
 	// AgentKind is the kind of agent that answered, nil when no agent
 	// handled the call. Calls from before agent kinds existed read
 	// VoiceAgentKindSendly.
@@ -480,6 +490,8 @@ type CallForwarding struct {
 	VoicemailTaken bool `json:"voicemailTaken"`
 	// MissedCallText is the text sent to a missed caller, nil when none was tried.
 	MissedCallText *CallForwardingMissedCallText `json:"missedCallText"`
+	// SipCode is the forwarded phone's final SIP code when it did not answer.
+	SipCode *int `json:"sipCode"`
 }
 
 // CallForwardingMissedCallText is what happened to a missed-call text.
@@ -688,6 +700,8 @@ type WebhookCallData struct {
 	CreditsCharged  int                  `json:"credits_charged"`
 	Billing         CallBilling          `json:"billing"`
 	HangupClass     *string              `json:"hangup_class"`
+	EndReason       *string              `json:"end_reason"`
+	SipCode         *int                 `json:"sip_code"`
 	AgentKind       *VoiceAgentKind      `json:"agent_kind"`
 	AgentFallback   bool                 `json:"agent_fallback"`
 	Transfer        *WebhookCallTransfer `json:"transfer"`

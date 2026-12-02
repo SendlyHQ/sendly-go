@@ -72,6 +72,7 @@ const (
 	WebhookEventNumberFailed               WebhookEventType = "number.failed"
 	WebhookEventNumberRequirementsRequired WebhookEventType = "number.requirements_required"
 	WebhookEventNumberReleased             WebhookEventType = "number.released"
+	WebhookEventNumberHealthChanged        WebhookEventType = "number.health_changed"
 	WebhookEventWhatsappAccountConnected   WebhookEventType = "whatsapp_account.connected"
 	WebhookEventWhatsappAccountFailed      WebhookEventType = "whatsapp_account.failed"
 	WebhookEventWhatsappTemplateApproved   WebhookEventType = "whatsapp_template.approved"

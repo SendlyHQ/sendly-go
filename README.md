@@ -2136,6 +2136,9 @@ fmt.Println(call.Status, call.DurationSecs, call.CreditsCharged)
 if call.HangupClass != nil {
     fmt.Println("ended:", *call.HangupClass)
 }
+if call.EndReason != nil && call.SipCode != nil {
+    fmt.Println("network:", *call.EndReason, *call.SipCode) // e.g. busy 486, blocked 608
+}
 for _, line := range call.Transcript {
     fmt.Printf("[%dms] %s: %s\n", line.AtMs, line.Speaker, line.Text)
 }
