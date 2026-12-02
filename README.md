@@ -2191,6 +2191,114 @@ ends `completed` with `HangupClass` `transferred`.
 Recordings of agent calls are dual-channel: the agent is on the left channel
 and the other party on the right.
 
+### Click-to-call
+
+Place a call that a person takes instead of an AI agent, for a CRM where an
+agent clicks a lead's number. Join it from your own web app, or have Sendly
+ring your phone first and dial the lead once you pick up. The same calling
+hours, do-not-call list, lines and daily minutes apply, `Consent` is
+optional, and the call is charged at the phone call rate.
+Ringing your phone first uses two lines, so that call costs twice the rate from the moment the lead answers, and counts as two lines and twice its minutes toward the daily limit.
+It is switched on
+workspace by workspace; until then these methods return a `*NotFoundError`
+with Code `sendly.CallErrorCodeHumanCallsNotEnabled`.
+
+```go
+// Join from a browser: hand call.Join.Token and call.Join.URL to your calling client
+call, err := client.Calls.ClickToCall(ctx, &sendly.ClickToCallRequest{
+    To:       "+15125550142",
+    Connect:  &sendly.CallConnectTarget{Type: sendly.CallConnectTypeBrowser, Name: "Dana"},
+    Metadata: map[string]string{"leadId": "lead_8812"},
+})
+fmt.Println(call.Join.ExpiresAt) // ten minutes from now
+
+// If the browser didn't join before the token expired, get a new one
+call, err = client.Calls.JoinToken(ctx, call.ID)
+
+// Or ring your own phone first; the lead rings once you pick up
+bridged, err := client.Calls.ClickToCall(ctx, &sendly.ClickToCallRequest{
+    To:      "+15125550142",
+    Connect: &sendly.CallConnectTarget{Type: sendly.CallConnectTypePhone, Number: "+15125550199"},
+})
+fmt.Println(*bridged.Connect.Number)
+```
+
+`JoinToken` returns a `*SendlyError` (409) with Code
+`CallErrorCodeCallNotJoinable` for a call not placed with
+`CallConnectTypeBrowser`, and `CallErrorCodeCallEnded` once the call is over.
+
+### Schedule a call
+
+Have Sendly ring your phone at a time you choose, then dial the lead once you
+pick up. `ScheduledAt` is an ISO 8601 time with a time zone (for example
+`t.Format(time.RFC3339)`), from 2 minutes to 30 days ahead, and both numbers
+must be inside calling hours then. The call comes back
+`sendly.CallStatusScheduled` and nothing is dialled until that time. Then
+every check runs again (calling hours, do-not-call list, credits, lines and
+daily minutes); one that fails ends the call `failed` or `cancelled` with a
+`HangupClass` naming it, and it is not retried. It is also cancelled if, by
+then, the API key that scheduled it was revoked, the person who scheduled it
+left the workspace, either of them lost permission to place calls, or the
+account was suspended. Like any call that rings your phone first, it uses two
+lines and costs twice the phone call rate from the moment the lead answers.
+
+```go
+remind := true
+call, err := client.Calls.Schedule(ctx, &sendly.ScheduleCallRequest{
+    To:          "+15125550142",
+    Connect:     &sendly.CallConnectTarget{Type: sendly.CallConnectTypePhone, Number: "+15125550199"},
+    ScheduledAt: "2026-12-02T15:00:00Z",
+    RemindBySms: &remind,
+})
+fmt.Println(call.Status, *call.ScheduledAt) // scheduled 2026-12-02T15:00:00.000Z
+
+// Move it while it is still scheduled
+moved, err := client.Calls.Reschedule(ctx, call.ID, "2026-12-03T16:30:00Z")
+
+// Or cancel it before it rings: cancelled, HangupClass schedule_cancelled
+cancelled, err := client.Calls.Cancel(ctx, call.ID)
+```
+
+With `RemindBySms`, when your phone doesn't pick up at the scheduled time
+Sendly texts it a reminder from the `From` number (charged like any SMS, and
+only when that number can text yours). `Cancel` and `Reschedule` return a
+`*SendlyError` (409) with Code `sendly.CallErrorCodeCallNotScheduled` once the
+call has rung or ended. List scheduled calls with
+`ListCallsRequest{Status: sendly.CallStatusScheduled}`. The
+`sendly.WebhookEventCallScheduled` webhook fires when a call is scheduled or
+moved, and `sendly.WebhookEventCallScheduleCancelled` when a scheduled call
+ends before it rings (you cancelled it, or a check failed when it was due;
+`HangupClass` says why); both carry `ScheduledAt` in `sendly.WebhookCallData`.
+
+### Call notes and handover to a person (preview)
+
+Switch call summaries on and Sendly writes notes after each answered agent
+call: a summary, what the caller wanted, the outcome, next steps, sentiment
+and any follow-up time. Writing them costs nothing, and the `call.summarized`
+webhook fires when they are ready. Give an agent a `Handover` and it can put
+the caller on hold, ring a person, brief them, and connect the call once they
+press 1 or say yes; if nobody takes it, the agent offers a call back or a
+text. A connected handover fires `call.transferred`.
+
+Both are in preview: until they are on for the workspace, the summary methods
+return a `*NotFoundError` with Code `call_summaries_not_enabled`, and sending
+`Handover` returns a 403 with Code `handover_not_enabled`.
+
+```go
+_, err := client.Voice.CallSummaries.Update(ctx, &sendly.UpdateVoiceCallSummarySettingsRequest{Enabled: true})
+
+notes, err := client.Calls.Summary(ctx, callID)
+if err == nil && notes.Status == "ready" {
+	fmt.Println(*notes.Summary, notes.NextSteps)
+}
+
+enabled, number := true, "+15125550142"
+when := "The caller wants to cancel or asks about billing"
+_, err = client.Voice.Agents.Update(ctx, agentID, &sendly.UpdateVoiceAgentRequest{
+	Handover: &sendly.VoiceAgentHandoverRequest{Enabled: &enabled, Number: &number, WhenToHandOver: &when},
+})
+```
+
 ### Configure voice
 
 Everything a call depends on can be set up in code: switch voice on for a
@@ -2315,6 +2423,51 @@ anew. An agent's `TransferTo` is the number it transfers a caller to when
 asked for a person, and the number `Calls.Transfer` uses when no `To` is
 given.
 
+### Forward a number's calls
+
+Ring another US or Canadian phone, such as your mobile, when someone calls
+one of your numbers. When nobody answers within the ring time, the caller can
+leave a voicemail (recorded and transcribed onto the call) and get a text back
+from the number. Saving turns forwarding on straight away (voice on, mode
+`forward`) and replaces the settings as a whole, so anything you leave out goes
+back to its default: 25 seconds of ringing, the caller's number as caller ID
+where the carrier network allows it, voicemail on with a greeting that names
+your business, and no missed-call text. Removing forwarding puts the number
+back to ringing your team in the dashboard.
+
+The missed-call text goes out from the number only when it can send texts
+(toll-free verification or a 10DLC campaign) and the caller has not opted out;
+it costs normal SMS credits, and your business name is added in front unless
+the text already has it. Each forwarded minute costs the inbound rate plus the
+outbound rate. Reads need `calls:read`; saving and removing need a live key
+with `calls:write`. Call forwarding is switched on workspace by workspace;
+until it is on for yours these calls return 404 `forwarding_not_enabled`. A
+`forwardTo` that is the number itself, another of your Sendly numbers, or not
+a US or Canadian number returns 400 `invalid_forward_to`. Each call to a
+forwarding number carries `forwarding` (`to`, `outcome`, `voicemailTaken`,
+`missedCallText`) and sends the `call.forwarded`, `call.missed` and
+`call.voicemail` webhooks.
+
+```go
+ringFor := 20
+textBack := true
+fwd, err := client.Voice.Numbers.SetForwarding(ctx, "+15125550123", &sendly.SetVoiceForwardingRequest{
+    ForwardTo:       "+15125550199",
+    RingTimeoutSecs: &ringFor,
+    MissedCallText:  &sendly.VoiceForwardingMissedCallTextRequest{Enabled: &textBack},
+})
+if err != nil {
+    log.Fatal(err)
+}
+fmt.Println(fwd.Active, fwd.ForwardTo) // true +15125550199
+
+current, err := client.Voice.Numbers.GetForwarding(ctx, "+15125550123")
+
+// Stop forwarding; returns the VoiceNumber, ringing the dashboard again
+number, err := client.Voice.Numbers.DeleteForwarding(ctx, "+15125550123")
+fmt.Println(number.VoiceMode) // ring_dashboard
+```
+
 ### Bring your own agent
 
 An agent's `Kind` says who answers its calls: `sendly.VoiceAgentKindSendly`
@@ -2391,6 +2544,28 @@ result, err = client.Voice.Agents.Test(ctx, agent.ID, &sendly.TestVoiceAgentRequ
 `tls_failed`, `auth_required`, `auth_failed`, `not_found`, `rejected` or
 `bad_reply`; more may be added. A SIP server answering shows the address and
 credentials work, not which agent picks up.
+
+## Embed
+
+Show Sendly components (a conversation, an inbox, the verification status) inside your own app. Create a short-lived session on your server for each page view and put a URL from `URLs` in an iframe. The token works for one workspace and the listed components until it expires, and never reveals your API key. Needs the `sms:read` and `sms:send` scopes.
+
+```go
+session, err := client.Embed.CreateSession(ctx, &sendly.CreateEmbedSessionRequest{
+	Components:       []sendly.EmbedComponent{sendly.EmbedComponentConversation},
+	ContactPhone:     "+15555550123",
+	AllowedOrigins:   []string{"https://crm.example.com"},
+	ExpiresInMinutes: 15,
+	Theme:            &sendly.EmbedThemeInput{AccentColor: "#2563eb", Appearance: "system", Radius: "md"},
+})
+if err != nil {
+	log.Fatal(err)
+}
+
+iframeSrc := session.URLs["conversation"]
+fmt.Println(iframeSrc, session.ExpiresAt, session.TestMode)
+```
+
+Components are `conversation` (needs `ContactPhone`), `inbox`, `verification-status` and `call-button` (shown disabled until calling from an embed is available). `AllowedOrigins` takes 1 to 5 https origins, scheme and host only. `ExpiresInMinutes` is 15 when zero and 60 at most. `ReadOnly: true` hides the composer. With an enterprise master key, `WorkspaceID` targets a workspace the enterprise owns. While embedded components are off for your account, the call returns a `*sendly.NotFoundError` with code `embed_not_enabled`.
 
 ## Error Handling
 
@@ -2567,6 +2742,46 @@ for _, r := range bulk.Results {
 Provisioning is limited to 120 requests a minute and 1,000 an hour, and a
 bulk call counts as one request. The client waits out the per-minute limit; the hourly one comes back as a
 `*sendly.RateLimitError` with Code `provision_rate_limit` and `RetryAfter` set.
+
+### Add an agent (preview)
+
+`client.Enterprise.Agents.Onboard` adds an agent in one request: their
+workspace, a hosted opt-in page, a toll-free number, the toll-free
+verification, and optionally an invitation and an API key. It runs in the
+background; read progress with `Get`. Your account needs the feature turned
+on; until then both calls return a 403 `feature_disabled` error.
+
+Leave out `TollFreeNumber` and a toll-free number is bought, which costs
+money. Pass the number already on the workspace's verification to reuse it.
+
+```go
+onboarding, err := client.Enterprise.Agents.Onboard(ctx, &sendly.OnboardAgentRequest{
+	ExternalID: "crm-agent-42",
+	Name:       "Ada Lovelace Insurance",
+	Business: sendly.AgentBusinessDetails{
+		BusinessName:   "Ada Lovelace Insurance LLC",
+		Website:        "https://adainsurance.example",
+		Address:        sendly.AgentBusinessAddress{Street: "1 Main St", City: "Austin", State: "TX", Zip: "78701"},
+		Contact:        sendly.AgentBusinessContact{FirstName: "Ada", LastName: "Lovelace", Email: "ada@adainsurance.example", Phone: "+15125550100"},
+		BRN:            "12-3456789",
+		UseCase:        "Insurance Services",
+		UseCaseSummary: "Policy reminders and quotes for customers who opted in.",
+		SampleMessages: "Hi Ada, your policy renews on 1 Jan. Reply STOP to opt out.",
+	},
+	APIKey: &sendly.AgentAPIKeyOptions{Name: "CRM key", Type: "live"},
+}, sendly.WithIdempotencyKey("onboard-crm-agent-42"))
+
+status, err := client.Enterprise.Agents.Get(ctx, onboarding.ID)
+for _, step := range status.Steps {
+	fmt.Println(step.Name, step.Status)
+}
+if status.APIKey != nil && status.APIKey.Key != "" {
+	fmt.Println("Store this now, it is shown once:", status.APIKey.Key)
+}
+```
+
+The same `ExternalID` always returns the same onboarding; sent again after a
+failure, it restarts from the failed step.
 
 ### Workspace Management
 

@@ -28,6 +28,48 @@ type VoiceService struct {
 	Agents *VoiceAgentsService
 	// Voices lists the voices an agent can speak with.
 	Voices *VoicesService
+	// CallSummaries switches AI notes after each answered call on or off
+	// (preview).
+	CallSummaries *VoiceCallSummariesService
+}
+
+// VoiceCallSummariesService reads and changes whether Sendly writes AI notes
+// after each answered call (preview). Until the preview is on, both methods
+// return a *NotFoundError with Code "call_summaries_not_enabled".
+type VoiceCallSummariesService struct {
+	client *Client
+}
+
+// VoiceCallSummarySettings is the workspace's call summaries setting.
+type VoiceCallSummarySettings struct {
+	Object  string `json:"object"`
+	Enabled bool   `json:"enabled"`
+}
+
+// UpdateVoiceCallSummarySettingsRequest is the body for
+// VoiceCallSummariesService.Update.
+type UpdateVoiceCallSummarySettingsRequest struct {
+	Enabled bool `json:"enabled"`
+}
+
+// VoiceAgentHandover is an agent's warm handover to a person (preview). The
+// agent puts the caller on hold, rings Number, briefs the person and
+// connects them once they press 1 or say yes; otherwise it offers a call
+// back or a text. Only sendly agents on phone calls hand over.
+type VoiceAgentHandover struct {
+	Enabled        bool    `json:"enabled"`
+	Number         *string `json:"number"`
+	WhenToHandOver string  `json:"whenToHandOver"`
+}
+
+// VoiceAgentHandoverRequest sets an agent's handover. Number, a US or
+// Canadian E.164 number, is required while Enabled is true. Set Enabled to
+// false to switch it off. Sending it before the preview is on returns a 403
+// with Code "handover_not_enabled".
+type VoiceAgentHandoverRequest struct {
+	Enabled        *bool   `json:"enabled,omitempty"`
+	Number         *string `json:"number,omitempty"`
+	WhenToHandOver *string `json:"whenToHandOver,omitempty"`
 }
 
 // VoiceNumbersService reads and changes the voice settings of the
@@ -60,6 +102,9 @@ const (
 	VoiceModeRingDashboard VoiceMode = "ring_dashboard"
 	// VoiceModeAgent means an AI agent answers.
 	VoiceModeAgent VoiceMode = "agent"
+	// VoiceModeForward means calls ring the phone set with
+	// VoiceNumbersService.SetForwarding.
+	VoiceModeForward VoiceMode = "forward"
 )
 
 // VoiceAgentKind is who answers an agent's calls, serialized as kind. The
@@ -165,7 +210,89 @@ const (
 	// your own (or Connection or RotateSigningSecret was sent) and the
 	// workspace's bring-your-own-agent feature is off. Support switches it on.
 	VoiceErrorCodeByoAgentsNotEnabled = "byo_agents_not_enabled"
+	// VoiceErrorCodeForwardingNotEnabled (404, *NotFoundError): call
+	// forwarding isn't switched on for the workspace.
+	VoiceErrorCodeForwardingNotEnabled = "forwarding_not_enabled"
+	// VoiceErrorCodeForwardingNotFound (404, *NotFoundError): the number has
+	// no call forwarding set up.
+	VoiceErrorCodeForwardingNotFound = "forwarding_not_found"
+	// VoiceErrorCodeInvalidForwardTo (400, *ValidationError): ForwardTo is
+	// the number itself, another Sendly number, or not a US or Canadian
+	// number.
+	VoiceErrorCodeInvalidForwardTo = "invalid_forward_to"
 )
+
+// VoiceForwardingCallerID is the caller ID a forwarded call shows.
+type VoiceForwardingCallerID string
+
+const (
+	// VoiceForwardingCallerIDCaller shows the caller's number where the
+	// carrier network allows it, and the forwarding number otherwise.
+	VoiceForwardingCallerIDCaller VoiceForwardingCallerID = "caller"
+	// VoiceForwardingCallerIDNumber always shows the forwarding number.
+	VoiceForwardingCallerIDNumber VoiceForwardingCallerID = "number"
+)
+
+// VoiceForwardingVoicemail is voicemail for a forwarded call nobody answered.
+type VoiceForwardingVoicemail struct {
+	Enabled bool `json:"enabled"`
+	// Greeting is what the caller hears first; nil uses the default.
+	Greeting *string `json:"greeting"`
+}
+
+// VoiceForwardingMissedCallText is the text sent to a caller nobody answered.
+type VoiceForwardingMissedCallText struct {
+	Enabled bool `json:"enabled"`
+	// Body is the text; nil sends the default.
+	Body *string `json:"body"`
+}
+
+// VoiceForwarding is where a number forwards its calls, and what happens
+// when nobody answers.
+type VoiceForwarding struct {
+	Object      string `json:"object"`
+	NumberID    string `json:"numberId"`
+	PhoneNumber string `json:"phoneNumber"`
+	// Active is true while calls are forwarded (VoiceMode is VoiceModeForward).
+	Active bool `json:"active"`
+	// ForwardTo is the phone that rings, in E.164 format.
+	ForwardTo string `json:"forwardTo"`
+	// RingTimeoutSecs is how long it rings before the call counts as missed.
+	RingTimeoutSecs int                           `json:"ringTimeoutSecs"`
+	CallerID        VoiceForwardingCallerID       `json:"callerId"`
+	Voicemail       VoiceForwardingVoicemail      `json:"voicemail"`
+	MissedCallText  VoiceForwardingMissedCallText `json:"missedCallText"`
+	CreatedAt       string                        `json:"createdAt"`
+	UpdatedAt       string                        `json:"updatedAt"`
+}
+
+// VoiceForwardingVoicemailRequest sets voicemail on SetForwarding.
+type VoiceForwardingVoicemailRequest struct {
+	Enabled  *bool   `json:"enabled,omitempty"`
+	Greeting *string `json:"greeting,omitempty"`
+}
+
+// VoiceForwardingMissedCallTextRequest sets the missed-call text on
+// SetForwarding. It is sent only when the number may send SMS and the caller
+// has not opted out, and costs normal SMS credits.
+type VoiceForwardingMissedCallTextRequest struct {
+	Enabled *bool   `json:"enabled,omitempty"`
+	Body    *string `json:"body,omitempty"`
+}
+
+// SetVoiceForwardingRequest is the body for VoiceNumbersService.SetForwarding.
+// Fields left nil take their defaults: 25 seconds of ringing, the caller's
+// number as caller ID, voicemail on and the missed-call text off.
+type SetVoiceForwardingRequest struct {
+	// ForwardTo is the US or Canadian phone to ring, in E.164 format. Required.
+	ForwardTo string `json:"forwardTo"`
+	// RingTimeoutSecs is 10 to 60. Keep it shorter than the time the phone
+	// takes to send calls to its own voicemail.
+	RingTimeoutSecs *int                                  `json:"ringTimeoutSecs,omitempty"`
+	CallerID        VoiceForwardingCallerID               `json:"callerId,omitempty"`
+	Voicemail       *VoiceForwardingVoicemailRequest      `json:"voicemail,omitempty"`
+	MissedCallText  *VoiceForwardingMissedCallTextRequest `json:"missedCallText,omitempty"`
+}
 
 // EmergencyAddress is the street address emergency services are sent to
 // when someone dials 911 from a number. US and Canadian addresses only.
@@ -316,6 +443,9 @@ type VoiceAgent struct {
 	SigningSecret string `json:"signingSecret,omitempty"`
 	// Tools are what the agent may do beyond talking.
 	Tools VoiceAgentTools `json:"tools"`
+	// Handover is the agent's handover to a person, nil until one is set
+	// (preview).
+	Handover *VoiceAgentHandover `json:"handover,omitempty"`
 	// CanSendSms is true when the agent holds its own scoped sending key. It
 	// texts only when Tools.SendSms is also on.
 	CanSendSms bool `json:"canSendSms"`
@@ -521,6 +651,8 @@ type CreateVoiceAgentRequest struct {
 	// Connection is how Sendly reaches your own agent, matching Kind.
 	// Required when Kind is one of your own.
 	Connection *VoiceAgentConnectionRequest `json:"connection,omitempty"`
+	// Handover hands callers to a person (preview).
+	Handover *VoiceAgentHandoverRequest `json:"handover,omitempty"`
 }
 
 // UpdateVoiceAgentRequest is the body for VoiceAgentsService.Update. Only
@@ -556,6 +688,8 @@ type UpdateVoiceAgentRequest struct {
 	// stops working at once. Only true is sent. Refused with a
 	// *ValidationError on a VoiceAgentKindSendly agent.
 	RotateSigningSecret bool `json:"rotateSigningSecret,omitempty"`
+	// Handover changes the agent's handover to a person (preview).
+	Handover *VoiceAgentHandoverRequest `json:"handover,omitempty"`
 }
 
 // TestVoiceAgentRequest is the body for VoiceAgentsService.Test. Leave it nil
@@ -897,6 +1031,83 @@ func (s *VoiceAgentsService) Delete(ctx context.Context, id string, opts ...Requ
 
 	var resp DeletedVoiceAgent
 	if err := s.client.request(ctx, "DELETE", "/voice/agents/"+voicePathSegment(id), nil, &resp, opts...); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// GetForwarding returns where a number forwards its calls. Requires the
+// calls:read scope. Returns a *NotFoundError with Code
+// VoiceErrorCodeForwardingNotEnabled, VoiceErrorCodeNumberNotFound or
+// VoiceErrorCodeForwardingNotFound.
+func (s *VoiceNumbersService) GetForwarding(ctx context.Context, number string) (*VoiceForwarding, error) {
+	if number == "" {
+		return nil, &ValidationError{APIError: APIError{Message: "number is required"}}
+	}
+
+	var resp VoiceForwarding
+	if err := s.client.request(ctx, "GET", "/voice/numbers/"+voicePathSegment(number)+"/forwarding", nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// Get reads whether AI notes are written after each answered call.
+func (s *VoiceCallSummariesService) Get(ctx context.Context) (*VoiceCallSummarySettings, error) {
+	var resp VoiceCallSummarySettings
+	if err := s.client.request(ctx, "GET", "/voice/call-summaries", nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// SetForwarding forwards a number's calls to another phone, with voicemail
+// and a missed-call text for callers nobody answers, and returns the saved
+// settings. Saving turns forwarding on: voice is switched on for the number
+// and its mode becomes VoiceModeForward. Requires a live API key and the
+// calls:write scope. Fails with VoiceErrorCodeInvalidForwardTo when
+// ForwardTo is the number itself, another Sendly number, or not a US or
+// Canadian number.
+func (s *VoiceNumbersService) SetForwarding(ctx context.Context, number string, req *SetVoiceForwardingRequest, opts ...RequestOption) (*VoiceForwarding, error) {
+	if number == "" {
+		return nil, &ValidationError{APIError: APIError{Message: "number is required"}}
+	}
+	if req == nil || req.ForwardTo == "" {
+		return nil, &ValidationError{APIError: APIError{Message: "forwardTo is required"}}
+	}
+
+	var resp VoiceForwarding
+	if err := s.client.request(ctx, "PUT", "/voice/numbers/"+voicePathSegment(number)+"/forwarding", req, &resp, opts...); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// DeleteForwarding stops forwarding a number's calls, removes its settings
+// and returns the number. A number that was forwarding goes back to ringing
+// the dashboard.
+func (s *VoiceNumbersService) DeleteForwarding(ctx context.Context, number string, opts ...RequestOption) (*VoiceNumber, error) {
+	if number == "" {
+		return nil, &ValidationError{APIError: APIError{Message: "number is required"}}
+	}
+
+	var resp VoiceNumber
+	if err := s.client.request(ctx, "DELETE", "/voice/numbers/"+voicePathSegment(number)+"/forwarding", nil, &resp, opts...); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// Update switches AI notes after each answered call on or off. Writing them
+// costs nothing. Requires a live API key and the calls:write scope (and
+// settings:write in a team workspace).
+func (s *VoiceCallSummariesService) Update(ctx context.Context, req *UpdateVoiceCallSummarySettingsRequest, opts ...RequestOption) (*VoiceCallSummarySettings, error) {
+	if req == nil {
+		return nil, &ValidationError{APIError: APIError{Message: "request is required"}}
+	}
+
+	var resp VoiceCallSummarySettings
+	if err := s.client.request(ctx, "PATCH", "/voice/call-summaries", req, &resp, opts...); err != nil {
 		return nil, err
 	}
 	return &resp, nil

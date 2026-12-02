@@ -22,6 +22,7 @@ type EnterpriseService struct {
 	Settings   *SettingsService
 	Billing    *BillingService
 	Credits    *CreditsService
+	Agents     *EnterpriseAgentsService
 }
 
 type CreditsService struct {

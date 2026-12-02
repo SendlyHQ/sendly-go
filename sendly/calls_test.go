@@ -3,6 +3,7 @@ package sendly
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -934,6 +935,446 @@ func TestCallsTransfer_Errors(t *testing.T) {
 		if code != tc.code || status != tc.status {
 			t.Errorf("expected %d/%q, got %d/%q", tc.status, tc.code, status, code)
 		}
+	}
+}
+
+const humanBrowserCallJSON = `{
+	"id": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+	"object": "call",
+	"kind": "pstn",
+	"direction": "outbound",
+	"status": "ringing",
+	"handledBy": "dashboard",
+	"agentId": null,
+	"from": "+15555550188",
+	"to": "+15555550123",
+	"callerName": "Dana",
+	"calleeName": "+15555550123",
+	"startedAt": "2026-09-12T14:03:11.000Z",
+	"answeredAt": null,
+	"endedAt": null,
+	"durationSecs": 0,
+	"creditsCharged": 0,
+	"billing": "metered",
+	"hangupClass": null,
+	"recordingStatus": null,
+	"metadata": {"leadId": "lead_8812"},
+	"connect": {"type": "browser", "number": null, "answeredAt": null},
+	"join": {"token": "join-token-placeholder", "url": "wss://voice.example.com", "expiresAt": "2026-09-12T14:13:11.000Z"}
+}`
+
+func TestCallsClickToCall_Browser(t *testing.T) {
+	var body map[string]interface{}
+	var key string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/calls" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		key = r.Header.Get("Idempotency-Key")
+		json.NewDecoder(r.Body).Decode(&body)
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(humanBrowserCallJSON))
+	}))
+	defer server.Close()
+
+	client := NewClient("test-api-key", WithBaseURL(server.URL))
+	call, err := client.Calls.ClickToCall(context.Background(), &ClickToCallRequest{
+		To:       "+15555550123",
+		Connect:  &CallConnectTarget{Type: CallConnectTypeBrowser, Name: "Dana"},
+		Metadata: map[string]string{"leadId": "lead_8812"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if key == "" {
+		t.Error("expected an Idempotency-Key")
+	}
+	want := `{"connect":{"name":"Dana","type":"browser"},"metadata":{"leadId":"lead_8812"},"to":"+15555550123"}`
+	if got, _ := json.Marshal(body); string(got) != want {
+		t.Errorf("body = %s, want %s", got, want)
+	}
+	if call.Join == nil || call.Join.Token != "join-token-placeholder" || call.Join.ExpiresAt != "2026-09-12T14:13:11.000Z" {
+		t.Errorf("unexpected join: %+v", call.Join)
+	}
+	if call.Connect == nil || call.Connect.Type != CallConnectTypeBrowser || call.Connect.Number != nil {
+		t.Errorf("unexpected connect: %+v", call.Connect)
+	}
+	if call.HandledBy != "dashboard" || call.ID == "" {
+		t.Errorf("unexpected call: %+v", call.Call)
+	}
+}
+
+func TestCallsClickToCall_PhoneSendsEveryOption(t *testing.T) {
+	var body map[string]interface{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&body)
+		payload := strings.Replace(humanBrowserCallJSON,
+			`"connect": {"type": "browser", "number": null, "answeredAt": null},`,
+			`"connect": {"type": "phone", "number": "+15555550142", "answeredAt": null},`, 1)
+		payload = strings.Replace(payload,
+			`"join": {"token": "join-token-placeholder", "url": "wss://voice.example.com", "expiresAt": "2026-09-12T14:13:11.000Z"}`,
+			`"join": null`, 1)
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(payload))
+	}))
+	defer server.Close()
+
+	record := true
+	client := NewClient("test-api-key", WithBaseURL(server.URL))
+	call, err := client.Calls.ClickToCall(context.Background(), &ClickToCallRequest{
+		To:              "+15555550123",
+		Connect:         &CallConnectTarget{Type: CallConnectTypePhone, Number: "+15555550142"},
+		From:            "+15555550188",
+		Record:          &record,
+		MaxDurationSecs: 900,
+		Consent:         testConsent,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	connect := body["connect"].(map[string]interface{})
+	if connect["type"] != "phone" || connect["number"] != "+15555550142" {
+		t.Errorf("unexpected connect body: %v", connect)
+	}
+	if body["record"] != true || body["maxDurationSecs"] != float64(900) || body["from"] != "+15555550188" || body["consent"] == nil {
+		t.Errorf("unexpected body: %v", body)
+	}
+	if call.Join != nil {
+		t.Errorf("expected no join for a phone call, got %+v", call.Join)
+	}
+	if call.Connect == nil || call.Connect.Number == nil || *call.Connect.Number != "+15555550142" {
+		t.Errorf("unexpected connect: %+v", call.Connect)
+	}
+}
+
+func TestCallsClickToCall_Validation(t *testing.T) {
+	client := NewClient("test-api-key", WithBaseURL("http://127.0.0.1:1"))
+	cases := []*ClickToCallRequest{
+		nil,
+		{Connect: &CallConnectTarget{Type: CallConnectTypeBrowser}},
+		{To: "+15555550123"},
+		{To: "+15555550123", Connect: &CallConnectTarget{Type: "sip"}},
+		{To: "+15555550123", Connect: &CallConnectTarget{Type: CallConnectTypePhone}},
+	}
+	for i, req := range cases {
+		if _, err := client.Calls.ClickToCall(context.Background(), req); !IsValidationError(err) {
+			t.Errorf("case %d: expected ValidationError, got %T", i, err)
+		}
+	}
+	if _, err := client.Calls.JoinToken(context.Background(), ""); !IsValidationError(err) {
+		t.Errorf("expected ValidationError for an empty id, got %T", err)
+	}
+}
+
+func TestCallsClickToCall_NotEnabled(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		w.Write([]byte(`{"error":"human_calls_not_enabled","message":"Calls you take yourself over the API aren't enabled for this workspace yet."}`))
+	}))
+	defer server.Close()
+
+	client := NewClient("test-api-key", WithBaseURL(server.URL))
+	_, err := client.Calls.ClickToCall(context.Background(), &ClickToCallRequest{
+		To:      "+15555550123",
+		Connect: &CallConnectTarget{Type: CallConnectTypeBrowser},
+	})
+	if !IsNotFoundError(err) {
+		t.Fatalf("expected NotFoundError, got %T (%v)", err, err)
+	}
+	if err.(*NotFoundError).Code != CallErrorCodeHumanCallsNotEnabled {
+		t.Errorf("expected Code human_calls_not_enabled, got %q", err.(*NotFoundError).Code)
+	}
+}
+
+func TestCallsJoinToken(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/calls/6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f/token" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		w.Write([]byte(humanBrowserCallJSON))
+	}))
+	defer server.Close()
+
+	client := NewClient("test-api-key", WithBaseURL(server.URL))
+	call, err := client.Calls.JoinToken(context.Background(), "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if call.Join == nil || call.Join.URL != "wss://voice.example.com" {
+		t.Errorf("unexpected join: %+v", call.Join)
+	}
+}
+
+func TestCallsJoinToken_Errors(t *testing.T) {
+	for _, code := range []string{CallErrorCodeCallNotJoinable, CallErrorCodeCallEnded} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusConflict)
+			w.Write([]byte(`{"error":"` + code + `","message":"No."}`))
+		}))
+		client := NewClient("test-api-key", WithBaseURL(server.URL))
+		_, err := client.Calls.JoinToken(context.Background(), "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f")
+		server.Close()
+		sendlyErr, ok := err.(*SendlyError)
+		if !ok || sendlyErr.Code != code || sendlyErr.StatusCode != http.StatusConflict {
+			t.Errorf("%s: unexpected error %T (%v)", code, err, err)
+		}
+	}
+}
+
+const scheduledCallJSON = `{
+	"id": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+	"object": "call",
+	"kind": "pstn",
+	"direction": "outbound",
+	"status": "scheduled",
+	"handledBy": "dashboard",
+	"agentId": null,
+	"from": "+15555550188",
+	"to": "+15555550123",
+	"callerName": "Dana",
+	"calleeName": "+15555550123",
+	"startedAt": "2026-12-01T18:00:00.000Z",
+	"answeredAt": null,
+	"endedAt": null,
+	"durationSecs": 0,
+	"creditsCharged": 0,
+	"billing": "metered",
+	"hangupClass": null,
+	"recordingStatus": null,
+	"metadata": {"leadId": "lead_8812"},
+	"connect": {"type": "phone", "number": "+15555550142", "answeredAt": null},
+	"scheduledAt": "2026-12-02T15:00:00.000Z",
+	"join": null
+}`
+
+func TestCallsSchedule(t *testing.T) {
+	var body map[string]interface{}
+	var key string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/calls" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		key = r.Header.Get("Idempotency-Key")
+		json.NewDecoder(r.Body).Decode(&body)
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(scheduledCallJSON))
+	}))
+	defer server.Close()
+
+	remind := true
+	client := NewClient("test-api-key", WithBaseURL(server.URL))
+	call, err := client.Calls.Schedule(context.Background(), &ScheduleCallRequest{
+		To:          "+15555550123",
+		Connect:     &CallConnectTarget{Type: CallConnectTypePhone, Number: "+15555550142", Name: "Dana"},
+		ScheduledAt: "2026-12-02T15:00:00Z",
+		RemindBySms: &remind,
+		From:        "+15555550188",
+		Metadata:    map[string]string{"leadId": "lead_8812"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if key == "" {
+		t.Error("expected an Idempotency-Key")
+	}
+	want := `{"connect":{"name":"Dana","number":"+15555550142","type":"phone"},"from":"+15555550188","metadata":{"leadId":"lead_8812"},"remindBySms":true,"scheduledAt":"2026-12-02T15:00:00Z","to":"+15555550123"}`
+	if got, _ := json.Marshal(body); string(got) != want {
+		t.Errorf("body = %s, want %s", got, want)
+	}
+	if call.Status != CallStatusScheduled {
+		t.Errorf("status = %q, want scheduled", call.Status)
+	}
+	if call.ScheduledAt == nil || *call.ScheduledAt != "2026-12-02T15:00:00.000Z" {
+		t.Errorf("unexpected scheduledAt: %v", call.ScheduledAt)
+	}
+	if call.Join != nil {
+		t.Errorf("expected no join, got %+v", call.Join)
+	}
+}
+
+func TestCallsSchedule_OmitsUnsetOptionsAndSendsCallerKey(t *testing.T) {
+	var body map[string]interface{}
+	var key string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key = r.Header.Get("Idempotency-Key")
+		json.NewDecoder(r.Body).Decode(&body)
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(scheduledCallJSON))
+	}))
+	defer server.Close()
+
+	client := NewClient("test-api-key", WithBaseURL(server.URL))
+	if _, err := client.Calls.Schedule(context.Background(), &ScheduleCallRequest{
+		To:          "+15555550123",
+		Connect:     &CallConnectTarget{Type: CallConnectTypePhone, Number: "+15555550142"},
+		ScheduledAt: "2026-12-02T15:00:00Z",
+	}, WithIdempotencyKey("sched-1")); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := `{"connect":{"number":"+15555550142","type":"phone"},"scheduledAt":"2026-12-02T15:00:00Z","to":"+15555550123"}`
+	if got, _ := json.Marshal(body); string(got) != want {
+		t.Errorf("body = %s, want %s", got, want)
+	}
+	if key != "sched-1" {
+		t.Errorf("Idempotency-Key = %q, want sched-1", key)
+	}
+}
+
+func TestCallsSchedule_Validation(t *testing.T) {
+	client := NewClient("test-api-key", WithBaseURL("http://127.0.0.1:1"))
+	phone := &CallConnectTarget{Type: CallConnectTypePhone, Number: "+15555550142"}
+	cases := []*ScheduleCallRequest{
+		nil,
+		{Connect: phone, ScheduledAt: "2026-12-02T15:00:00Z"},
+		{To: "+15555550123", ScheduledAt: "2026-12-02T15:00:00Z"},
+		{To: "+15555550123", Connect: &CallConnectTarget{Type: CallConnectTypeBrowser}, ScheduledAt: "2026-12-02T15:00:00Z"},
+		{To: "+15555550123", Connect: &CallConnectTarget{Type: CallConnectTypePhone}, ScheduledAt: "2026-12-02T15:00:00Z"},
+		{To: "+15555550123", Connect: phone},
+		{To: "+15555550123", Connect: phone, ScheduledAt: "  "},
+	}
+	for i, req := range cases {
+		if _, err := client.Calls.Schedule(context.Background(), req); !IsValidationError(err) {
+			t.Errorf("case %d: expected ValidationError, got %T", i, err)
+		}
+	}
+	if _, err := client.Calls.Cancel(context.Background(), ""); !IsValidationError(err) {
+		t.Errorf("expected ValidationError for an empty id, got %T", err)
+	}
+	if _, err := client.Calls.Reschedule(context.Background(), "", "2026-12-03T16:30:00Z"); !IsValidationError(err) {
+		t.Errorf("expected ValidationError for an empty id, got %T", err)
+	}
+	if _, err := client.Calls.Reschedule(context.Background(), "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f", ""); !IsValidationError(err) {
+		t.Errorf("expected ValidationError for an empty scheduledAt, got %T", err)
+	}
+}
+
+func TestCallsSchedule_OutsideCallingHours(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		w.Write([]byte(`{"error":"outside_calling_hours","message":"That time is outside calling hours for one of the numbers."}`))
+	}))
+	defer server.Close()
+
+	client := NewClient("test-api-key", WithBaseURL(server.URL))
+	_, err := client.Calls.Schedule(context.Background(), &ScheduleCallRequest{
+		To:          "+15555550123",
+		Connect:     &CallConnectTarget{Type: CallConnectTypePhone, Number: "+15555550142"},
+		ScheduledAt: "2026-12-02T03:00:00Z",
+	})
+	if !IsValidationError(err) {
+		t.Fatalf("expected ValidationError, got %T (%v)", err, err)
+	}
+	if err.(*ValidationError).Code != CallErrorCodeOutsideCallingHours {
+		t.Errorf("expected Code outside_calling_hours, got %q", err.(*ValidationError).Code)
+	}
+}
+
+func TestCallsCancel(t *testing.T) {
+	var key, rawBody string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/calls/6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f/cancel" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		key = r.Header.Get("Idempotency-Key")
+		b, _ := io.ReadAll(r.Body)
+		rawBody = string(b)
+		payload := strings.Replace(scheduledCallJSON, `"status": "scheduled"`, `"status": "cancelled"`, 1)
+		payload = strings.Replace(payload, `"hangupClass": null`, `"hangupClass": "schedule_cancelled"`, 1)
+		w.Write([]byte(payload))
+	}))
+	defer server.Close()
+
+	client := NewClient("test-api-key", WithBaseURL(server.URL))
+	call, err := client.Calls.Cancel(context.Background(), "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if key == "" {
+		t.Error("expected an Idempotency-Key")
+	}
+	if rawBody != "{}" {
+		t.Errorf("body = %q, want {}", rawBody)
+	}
+	if call.Status != CallStatusCancelled || call.HangupClass == nil || *call.HangupClass != "schedule_cancelled" {
+		t.Errorf("unexpected call: status %q, hangupClass %v", call.Status, call.HangupClass)
+	}
+	if call.ScheduledAt == nil || *call.ScheduledAt != "2026-12-02T15:00:00.000Z" {
+		t.Errorf("unexpected scheduledAt: %v", call.ScheduledAt)
+	}
+}
+
+func TestCallsReschedule(t *testing.T) {
+	var body map[string]interface{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "PATCH" || r.URL.Path != "/calls/6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		w.Write([]byte(strings.Replace(scheduledCallJSON, "2026-12-02T15:00:00.000Z", "2026-12-03T16:30:00.000Z", 1)))
+	}))
+	defer server.Close()
+
+	client := NewClient("test-api-key", WithBaseURL(server.URL))
+	call, err := client.Calls.Reschedule(context.Background(), "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f", "2026-12-03T16:30:00Z")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got, _ := json.Marshal(body); string(got) != `{"scheduledAt":"2026-12-03T16:30:00Z"}` {
+		t.Errorf("body = %s", got)
+	}
+	if call.Status != CallStatusScheduled || call.ScheduledAt == nil || *call.ScheduledAt != "2026-12-03T16:30:00.000Z" {
+		t.Errorf("unexpected call: status %q, scheduledAt %v", call.Status, call.ScheduledAt)
+	}
+}
+
+func TestCallsCancelAndReschedule_NotScheduled(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		w.Write([]byte(`{"error":"call_not_scheduled","message":"This call has already rung or ended."}`))
+	}))
+	defer server.Close()
+
+	client := NewClient("test-api-key", WithBaseURL(server.URL))
+	id := "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"
+	_, cancelErr := client.Calls.Cancel(context.Background(), id)
+	_, rescheduleErr := client.Calls.Reschedule(context.Background(), id, "2026-12-03T16:30:00Z")
+	for name, err := range map[string]error{"cancel": cancelErr, "reschedule": rescheduleErr} {
+		sendlyErr, ok := err.(*SendlyError)
+		if !ok || sendlyErr.Code != CallErrorCodeCallNotScheduled || sendlyErr.StatusCode != http.StatusConflict {
+			t.Errorf("%s: unexpected error %T (%v)", name, err, err)
+		}
+	}
+}
+
+func TestCallsList_Scheduled(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("status") != "scheduled" {
+			t.Errorf("status = %q, want scheduled", r.URL.Query().Get("status"))
+		}
+		w.Write([]byte(`{"data":[` + scheduledCallJSON + `],"pagination":{"total":1,"limit":50,"offset":0,"hasMore":false}}`))
+	}))
+	defer server.Close()
+
+	client := NewClient("test-api-key", WithBaseURL(server.URL))
+	page, err := client.Calls.List(context.Background(), &ListCallsRequest{Status: CallStatusScheduled})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(page.Data) != 1 || page.Data[0].ScheduledAt == nil {
+		t.Errorf("unexpected page: %+v", page)
+	}
+}
+
+func TestWebhookCallData_ScheduledAt(t *testing.T) {
+	if WebhookEventCallScheduled != "call.scheduled" || WebhookEventCallScheduleCancelled != "call.schedule_cancelled" {
+		t.Errorf("unexpected event types %q, %q", WebhookEventCallScheduled, WebhookEventCallScheduleCancelled)
+	}
+	var data WebhookCallData
+	if err := json.Unmarshal([]byte(`{"id":"call_1","status":"cancelled","hangup_class":"key_revoked","scheduled_at":"2026-12-02T15:00:00.000Z"}`), &data); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if data.ScheduledAt == nil || *data.ScheduledAt != "2026-12-02T15:00:00.000Z" || *data.HangupClass != "key_revoked" {
+		t.Errorf("unexpected data: %+v", data)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"strconv"
+	"strings"
 )
 
 // CallsService places, lists, inspects and ends phone calls.
@@ -56,11 +57,15 @@ const (
 	CallDirectionOutbound CallDirection = "outbound"
 )
 
-// CallStatus is where a call stands, serialized as status. Ringing and
-// Active are live; every other value is terminal.
+// CallStatus is where a call stands, serialized as status. Scheduled is
+// waiting for its ScheduledAt; Ringing and Active are live; every other
+// value is terminal.
 type CallStatus string
 
 const (
+	// CallStatusScheduled means a call placed with Schedule is waiting for
+	// its ScheduledAt; nothing has been dialled yet.
+	CallStatusScheduled CallStatus = "scheduled"
 	// CallStatusRinging means the far end has not answered yet.
 	CallStatusRinging CallStatus = "ringing"
 	// CallStatusActive means the call is connected.
@@ -241,7 +246,131 @@ const (
 	CallErrorCodeLiveKeyRequired = "live_key_required"
 	// CallErrorCodeInternal (500, *SendlyError): something went wrong on Sendly's side.
 	CallErrorCodeInternal = "voice_internal_error"
+	// CallErrorCodeHumanCallsNotEnabled (404, *NotFoundError): click-to-call
+	// isn't switched on for the workspace yet.
+	CallErrorCodeHumanCallsNotEnabled = "human_calls_not_enabled"
+	// CallErrorCodeCallNotJoinable (409, *SendlyError): JoinToken was asked
+	// for a call that wasn't placed with CallConnectTypeBrowser.
+	CallErrorCodeCallNotJoinable = "call_not_joinable"
+	// CallErrorCodeCallEnded (409, *SendlyError): the call has already ended.
+	CallErrorCodeCallEnded = "call_ended"
+	// CallErrorCodeDoNotCall (409, *SendlyError): the number is on the
+	// workspace's do-not-call list.
+	CallErrorCodeDoNotCall = "do_not_call"
+	// CallErrorCodeOutsideCallingHours (422, *SendlyError): calls can only be
+	// placed between 8am and 9pm in the recipient's local time.
+	CallErrorCodeOutsideCallingHours = "outside_calling_hours"
+	// CallErrorCodeCallNotScheduled (409, *SendlyError): Cancel or
+	// Reschedule was asked for a call that has already rung or ended.
+	CallErrorCodeCallNotScheduled = "call_not_scheduled"
 )
+
+// CallConnectType is how the person on a click-to-call call joins it.
+type CallConnectType string
+
+const (
+	// CallConnectTypeBrowser joins from a browser with the call's join token.
+	CallConnectTypeBrowser CallConnectType = "browser"
+	// CallConnectTypePhone has Sendly ring a phone first, then dial the
+	// call's number once that phone picks up.
+	CallConnectTypePhone CallConnectType = "phone"
+)
+
+// CallConnect says how the person on a call placed with
+// CallsService.ClickToCall joins it. It is nil on every other call.
+type CallConnect struct {
+	// Type is CallConnectTypeBrowser or CallConnectTypePhone.
+	Type CallConnectType `json:"type"`
+	// Number is the phone Sendly rang first, nil for a browser call.
+	Number *string `json:"number"`
+	// AnsweredAt is when that phone picked up (ISO 8601), nil until then
+	// and always nil for a browser call.
+	AnsweredAt *string `json:"answeredAt"`
+}
+
+// CallJoin is what a browser needs to join a call placed with
+// CallConnectTypeBrowser.
+type CallJoin struct {
+	// Token is a signed token that lets one browser join this call only.
+	Token string `json:"token"`
+	// URL is where the Sendly calling client connects.
+	URL string `json:"url"`
+	// ExpiresAt is when Token stops working (ISO 8601), ten minutes after
+	// it was issued.
+	ExpiresAt string `json:"expiresAt"`
+}
+
+// HumanCall is a call placed with CallsService.ClickToCall, as that method
+// and CallsService.JoinToken return it.
+type HumanCall struct {
+	Call
+	// Join is what a browser needs to join the call, nil when
+	// Connect.Type is CallConnectTypePhone.
+	Join *CallJoin `json:"join"`
+}
+
+// CallConnectTarget is how you join a call you place with ClickToCall.
+type CallConnectTarget struct {
+	// Type is CallConnectTypeBrowser or CallConnectTypePhone. Required.
+	Type CallConnectType `json:"type"`
+	// Number is the phone to ring first, in E.164 format. Required for
+	// CallConnectTypePhone: a US or Canadian number that isn't To, the From
+	// number or another Sendly number, and isn't on the do-not-call list.
+	Number string `json:"number,omitempty"`
+	// Name is shown as the caller (1-100 chars). Optional.
+	Name string `json:"name,omitempty"`
+}
+
+// ClickToCallRequest is the body for CallsService.ClickToCall.
+type ClickToCallRequest struct {
+	// To is the number to call, in E.164 format. US and Canada only.
+	To string `json:"to"`
+	// Connect is how you join the call. Required.
+	Connect *CallConnectTarget `json:"connect"`
+	// From is a local voice-enabled number in the workspace to call from.
+	// Optional when the workspace has exactly one.
+	From string `json:"from,omitempty"`
+	// Record records the call, or not; nil uses the workspace setting.
+	// Nothing announces the recording, so tell the other person.
+	Record *bool `json:"record,omitempty"`
+	// MaxDurationSecs is the longest the call may run once answered,
+	// 60-3600. Zero uses the default.
+	MaxDurationSecs int `json:"maxDurationSecs,omitempty"`
+	// Consent is an optional attestation stored with the call.
+	Consent *CallConsent `json:"consent,omitempty"`
+	// Metadata is up to 20 string pairs stored with the call, as on Create.
+	Metadata map[string]string `json:"metadata,omitempty"`
+}
+
+// ScheduleCallRequest is the body for CallsService.Schedule: a call that
+// rings your phone first, at a time you choose.
+type ScheduleCallRequest struct {
+	// To is the number to call, in E.164 format. US and Canada only.
+	To string `json:"to"`
+	// Connect is your own phone, rung first at ScheduledAt. Required, with
+	// Type CallConnectTypePhone and a Number.
+	Connect *CallConnectTarget `json:"connect"`
+	// ScheduledAt is when to ring your phone (ISO 8601 with a time zone,
+	// for example t.Format(time.RFC3339)), 2 minutes to 30 days ahead. Both
+	// numbers must be inside calling hours then. Required.
+	ScheduledAt string `json:"scheduledAt"`
+	// RemindBySms texts your phone a reminder from the From number when it
+	// doesn't pick up at the scheduled time. Sent only when that number can
+	// text yours, and charged like any SMS. nil leaves it off.
+	RemindBySms *bool `json:"remindBySms,omitempty"`
+	// From is a local voice-enabled number in the workspace to call from.
+	// Optional when the workspace has exactly one.
+	From string `json:"from,omitempty"`
+	// Record records the call, or not; nil uses the workspace setting.
+	Record *bool `json:"record,omitempty"`
+	// MaxDurationSecs is the longest the call may run once answered,
+	// 60-3600. Zero uses the default.
+	MaxDurationSecs int `json:"maxDurationSecs,omitempty"`
+	// Consent is an optional attestation stored with the call.
+	Consent *CallConsent `json:"consent,omitempty"`
+	// Metadata is up to 20 string pairs stored with the call, as on Create.
+	Metadata map[string]string `json:"metadata,omitempty"`
+}
 
 // Call is a phone call (or a browser-to-browser call between teammates).
 type Call struct {
@@ -295,7 +424,14 @@ type Call struct {
 	// voicemail_unavailable) and setup problems (setup_failed,
 	// agent_dispatch_failed, agent_api_unreachable, agent_already_ended,
 	// agent_byo_failed). agent_remote_hangup means your own agent ended the
-	// call. Anything unrecognised is reported as "ended".
+	// call. A call placed with Schedule that never rang ends with
+	// schedule_cancelled (you cancelled it), or with the check that failed
+	// when it was due: outside_calling_hours, do_not_call,
+	// insufficient_credits, lines_busy, daily_call_limit, calls_not_enabled,
+	// account_suspended, key_revoked (the key that scheduled it was revoked
+	// or expired), member_removed (the person who scheduled it left the
+	// workspace) or permission_removed (that person or key may no longer
+	// place calls). Anything unrecognised is reported as "ended".
 	HangupClass *string `json:"hangupClass"`
 	// AgentKind is the kind of agent that answered, nil when no agent
 	// handled the call. Calls from before agent kinds existed read
@@ -308,6 +444,8 @@ type Call struct {
 	// Transfer is the call's latest transfer, nil when it was never
 	// transferred.
 	Transfer *CallTransfer `json:"transfer"`
+	// Forwarding is set only on a call the number forwarded to another phone.
+	Forwarding *CallForwarding `json:"forwarding,omitempty"`
 	// RecordingStatus is the recording's state, nil when there is nothing to report.
 	RecordingStatus *CallRecordingStatus `json:"recordingStatus"`
 	// Metadata is the string map attached on Create; empty when none.
@@ -315,6 +453,76 @@ type Call struct {
 	// Transcript is what was said, in order. Only present on Get, and only
 	// for agent-handled calls (empty when nothing was said).
 	Transcript []CallTranscriptLine `json:"transcript,omitempty"`
+	// Summary is the call's AI notes. Only present on Get, and only once
+	// call summaries are switched on for the workspace (preview).
+	Summary *CallSummary `json:"summary,omitempty"`
+	// Handover is the agent's warm handover to a person. Only present on
+	// Get, and only when the agent handed the call over (preview).
+	Handover *CallHandover `json:"handover,omitempty"`
+	// Connect says how the person joins a call placed with ClickToCall,
+	// nil on every other call.
+	Connect *CallConnect `json:"connect,omitempty"`
+	// ScheduledAt is when Sendly rings your phone for a call placed with
+	// Schedule (ISO 8601), before and after it rings; nil on every other
+	// call.
+	ScheduledAt *string `json:"scheduledAt,omitempty"`
+}
+
+// CallForwarding is what happened to a call the number forwarded.
+type CallForwarding struct {
+	// To is the phone it rang, in E.164 format.
+	To string `json:"to"`
+	// Outcome is ringing, answered, no_answer, busy, failed, caller_hung_up
+	// or skipped.
+	Outcome string `json:"outcome"`
+	// VoicemailTaken is true when the caller left a voicemail.
+	VoicemailTaken bool `json:"voicemailTaken"`
+	// MissedCallText is the text sent to a missed caller, nil when none was tried.
+	MissedCallText *CallForwardingMissedCallText `json:"missedCallText"`
+}
+
+// CallForwardingMissedCallText is what happened to a missed-call text.
+type CallForwardingMissedCallText struct {
+	// Status is sent, skipped or failed.
+	Status string `json:"status"`
+	// Reason is why it was skipped or failed, such as opted_out.
+	Reason *string `json:"reason"`
+	// MessageID is the text's message id, nil when none was created.
+	MessageID *string `json:"messageId"`
+}
+
+// CallSummary is a call's AI-written notes (preview), from
+// CallsService.Summary or Call.Summary. Status is "none", "pending",
+// "ready", "failed" or "skipped"; the text fields are set only when ready.
+type CallSummary struct {
+	Object       string   `json:"object"`
+	CallID       string   `json:"callId"`
+	Status       string   `json:"status"`
+	Summary      *string  `json:"summary"`
+	CallerIntent *string  `json:"callerIntent"`
+	Outcome      *string  `json:"outcome"`
+	NextSteps    []string `json:"nextSteps"`
+	// Sentiment is "positive", "neutral", "negative" or "mixed".
+	Sentiment *string `json:"sentiment"`
+	// FollowUpAt is when the other party asked to be contacted again (ISO 8601).
+	FollowUpAt *string `json:"followUpAt"`
+	// FailureReason is set when Status is "failed" or "skipped".
+	FailureReason *string `json:"failureReason"`
+	CompletedAt   *string `json:"completedAt"`
+}
+
+// CallHandover is an AI agent's warm handover to a person (preview).
+// Status is "dialing", "connected" or "failed"; AcceptedBy is "keypad" or
+// "voice".
+type CallHandover struct {
+	To            string  `json:"to"`
+	Status        string  `json:"status"`
+	Reason        string  `json:"reason"`
+	Briefing      string  `json:"briefing"`
+	FailureReason *string `json:"failureReason"`
+	AcceptedBy    *string `json:"acceptedBy"`
+	StartedAt     string  `json:"startedAt"`
+	ConnectedAt   *string `json:"connectedAt"`
 }
 
 // CallTransfer is the latest transfer on a call.
@@ -456,9 +664,9 @@ type CallRecording struct {
 	ContentType *string `json:"contentType"`
 }
 
-// WebhookCallData is the data.object of a call.started, call.completed or
-// call.recording.ready event: the Call in snake_case. Decode it with
-// WebhookEvent.DecodeObject.
+// WebhookCallData is the data.object of a call.started, call.completed,
+// call.recording.ready, call.scheduled or call.schedule_cancelled event: the
+// Call in snake_case. Decode it with WebhookEvent.DecodeObject.
 type WebhookCallData struct {
 	ID              string               `json:"id"`
 	Object          string               `json:"object"`
@@ -484,6 +692,7 @@ type WebhookCallData struct {
 	Transfer        *WebhookCallTransfer `json:"transfer"`
 	RecordingStatus *CallRecordingStatus `json:"recording_status"`
 	Metadata        map[string]string    `json:"metadata"`
+	ScheduledAt     *string              `json:"scheduled_at,omitempty"`
 	OrganizationID  *string              `json:"organization_id,omitempty"`
 }
 
@@ -522,6 +731,133 @@ func (s *CallsService) Create(ctx context.Context, req *CreateCallRequest, opts 
 
 	var resp Call
 	if err := s.client.request(ctx, "POST", "/calls", req, &resp, opts...); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// ClickToCall places a call that a person takes instead of an AI agent and
+// returns at once with the call ringing. With CallConnectTypeBrowser the
+// result carries Join, a ten-minute token for the Sendly calling client in
+// your own web app. With CallConnectTypePhone Sendly rings Connect.Number
+// first and dials To once it picks up. The same calling hours (8am to 9pm
+// at the recipient's local time), do-not-call list, lines and daily minutes
+// apply as for any call, and it is charged at the phone call rate.
+// Ringing your phone first uses two lines, so that call costs twice the
+// rate from the moment the lead answers, and counts as two lines and twice
+// its minutes toward the daily limit.
+// Requires
+// a live API key, the calls:write scope and click-to-call switched on for
+// the workspace (otherwise CallErrorCodeHumanCallsNotEnabled, 404). An
+// Idempotency-Key is sent automatically.
+func (s *CallsService) ClickToCall(ctx context.Context, req *ClickToCallRequest, opts ...RequestOption) (*HumanCall, error) {
+	if req == nil {
+		return nil, &ValidationError{APIError: APIError{Message: "request is required"}}
+	}
+	if req.To == "" {
+		return nil, &ValidationError{APIError: APIError{Message: "to is required"}}
+	}
+	if req.Connect == nil || (req.Connect.Type != CallConnectTypeBrowser && req.Connect.Type != CallConnectTypePhone) {
+		return nil, &ValidationError{APIError: APIError{Message: "connect type must be browser or phone"}}
+	}
+	if req.Connect.Type == CallConnectTypePhone && req.Connect.Number == "" {
+		return nil, &ValidationError{APIError: APIError{Message: "connect number is required for a phone connect"}}
+	}
+
+	var resp HumanCall
+	if err := s.client.request(ctx, "POST", "/calls", req, &resp, opts...); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// JoinToken returns the call with a new ten-minute Join token, to join a
+// call placed with CallConnectTypeBrowser for a browser that didn't join before its token
+// expired. Once a browser has joined, leaving ends the call. Refusals: CallErrorCodeCallNotJoinable and
+// CallErrorCodeCallEnded (409). Requires a live API key and the calls:write
+// scope.
+func (s *CallsService) JoinToken(ctx context.Context, id string) (*HumanCall, error) {
+	if id == "" {
+		return nil, &ValidationError{APIError: APIError{Message: "call id is required"}}
+	}
+
+	var resp HumanCall
+	if err := s.client.request(ctx, "POST", "/calls/"+url.PathEscape(id)+"/token", map[string]interface{}{}, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// Schedule places a call that rings your phone first, then dials To once
+// you pick up, at ScheduledAt. It returns at once with the call
+// CallStatusScheduled and ScheduledAt set; nothing is dialled until then.
+// At that time every check runs again (calling hours, do-not-call list,
+// credits, lines and daily minutes); one that fails ends the call failed or
+// cancelled with a HangupClass naming it, and it is not retried. Like any
+// call that rings your phone first, it uses two lines and costs twice the
+// phone call rate from the moment To answers. Requires a live API key, the
+// calls:write scope and click-to-call switched on for the workspace
+// (otherwise CallErrorCodeHumanCallsNotEnabled, 404). Refusals include
+// "invalid_request" (400, *ValidationError) when ScheduledAt is not 2
+// minutes to 30 days ahead, CallErrorCodeOutsideCallingHours (422) and
+// CallErrorCodeVoiceUnavailable (503). An Idempotency-Key is sent
+// automatically.
+func (s *CallsService) Schedule(ctx context.Context, req *ScheduleCallRequest, opts ...RequestOption) (*HumanCall, error) {
+	if req == nil {
+		return nil, &ValidationError{APIError: APIError{Message: "request is required"}}
+	}
+	if req.To == "" {
+		return nil, &ValidationError{APIError: APIError{Message: "to is required"}}
+	}
+	if req.Connect == nil || req.Connect.Type != CallConnectTypePhone || req.Connect.Number == "" {
+		return nil, &ValidationError{APIError: APIError{Message: "connect must be a phone with a number for a scheduled call"}}
+	}
+	if strings.TrimSpace(req.ScheduledAt) == "" {
+		return nil, &ValidationError{APIError: APIError{Message: "scheduledAt is required"}}
+	}
+
+	var resp HumanCall
+	if err := s.client.request(ctx, "POST", "/calls", req, &resp, opts...); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// Cancel cancels a scheduled call before it rings and returns it
+// cancelled, with HangupClass schedule_cancelled; cancelling it again
+// returns it as it is. Refusals: CallErrorCodeCallNotFound (404) and
+// CallErrorCodeCallNotScheduled (409) once the call has rung or ended.
+// Requires a live API key and the calls:write scope. An Idempotency-Key is
+// sent automatically.
+func (s *CallsService) Cancel(ctx context.Context, id string, opts ...RequestOption) (*Call, error) {
+	if id == "" {
+		return nil, &ValidationError{APIError: APIError{Message: "call id is required"}}
+	}
+
+	var resp Call
+	if err := s.client.request(ctx, "POST", "/calls/"+url.PathEscape(id)+"/cancel", map[string]interface{}{}, &resp, opts...); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// Reschedule moves a scheduled call to scheduledAt (ISO 8601 with a time
+// zone, 2 minutes to 30 days ahead) while it is still CallStatusScheduled,
+// and returns it with the new ScheduledAt. Refusals:
+// CallErrorCodeCallNotFound (404), CallErrorCodeCallNotScheduled (409),
+// CallErrorCodeOutsideCallingHours (422) and CallErrorCodeVoiceUnavailable
+// (503). Requires a live API key and the calls:write scope.
+func (s *CallsService) Reschedule(ctx context.Context, id string, scheduledAt string, opts ...RequestOption) (*Call, error) {
+	if id == "" {
+		return nil, &ValidationError{APIError: APIError{Message: "call id is required"}}
+	}
+	if strings.TrimSpace(scheduledAt) == "" {
+		return nil, &ValidationError{APIError: APIError{Message: "scheduledAt is required"}}
+	}
+
+	var resp Call
+	body := map[string]string{"scheduledAt": scheduledAt}
+	if err := s.client.request(ctx, "PATCH", "/calls/"+url.PathEscape(id), body, &resp, opts...); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -629,6 +965,22 @@ func (s *CallsService) Recording(ctx context.Context, id string) (*CallRecording
 
 	var resp CallRecording
 	if err := s.client.request(ctx, "GET", "/calls/"+url.PathEscape(id)+"/recording", nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// Summary returns a call's AI notes (preview). Notes are written shortly
+// after an answered agent call ends, once call summaries are switched on
+// (VoiceCallSummariesService.Update). Until the preview is on, it returns a
+// *NotFoundError with Code "call_summaries_not_enabled".
+func (s *CallsService) Summary(ctx context.Context, id string) (*CallSummary, error) {
+	if id == "" {
+		return nil, &ValidationError{APIError: APIError{Message: "call id is required"}}
+	}
+
+	var resp CallSummary
+	if err := s.client.request(ctx, "GET", "/calls/"+url.PathEscape(id)+"/summary", nil, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil

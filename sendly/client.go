@@ -84,6 +84,8 @@ type Client struct {
 	Calls *CallsService
 	// Voice configures voice: numbers, emergency addresses, AI agents and their voices.
 	Voice *VoiceService
+	// Embed creates short-lived sessions that show Sendly components inside your own app.
+	Embed *EmbedService
 	// ShortCodes lists the workspace's short codes and manages its short code application.
 	ShortCodes *ShortCodesService
 
@@ -179,6 +181,7 @@ func NewClient(apiKey string, opts ...ClientOption) *Client {
 		Settings:   &SettingsService{client: c},
 		Billing:    &BillingService{client: c},
 		Credits:    &CreditsService{client: c},
+		Agents:     &EnterpriseAgentsService{client: c},
 	}
 	c.BusinessUpgrade = &BusinessUpgradeService{client: c}
 	c.Links = &LinksService{client: c}
@@ -196,11 +199,13 @@ func NewClient(apiKey string, opts ...ClientOption) *Client {
 		Brands:       &RCSBrandsService{client: c},
 	}
 	c.Calls = &CallsService{client: c}
+	c.Embed = &EmbedService{client: c}
 	c.Voice = &VoiceService{
-		client:  c,
-		Numbers: &VoiceNumbersService{client: c},
-		Agents:  &VoiceAgentsService{client: c},
-		Voices:  &VoicesService{client: c},
+		client:        c,
+		Numbers:       &VoiceNumbersService{client: c},
+		Agents:        &VoiceAgentsService{client: c},
+		Voices:        &VoicesService{client: c},
+		CallSummaries: &VoiceCallSummariesService{client: c},
 	}
 	c.ShortCodes = &ShortCodesService{
 		client:      c,
