@@ -219,7 +219,8 @@ const (
 	// again in a moment.
 	CallErrorCodeLinesBusy = "lines_busy"
 	// CallErrorCodeDailyCallLimit (429, *RateLimitError): today's calling
-	// limit has been reached.
+	// limit has been reached: the workspace's or platform's minutes, or,
+	// with calling guardrails on, the from number's calls for the UTC day.
 	CallErrorCodeDailyCallLimit = "daily_call_limit"
 	// CallErrorCodeCallNotFound (404, *NotFoundError): no call with that ID
 	// in this workspace.
