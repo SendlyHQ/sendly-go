@@ -3,8 +3,8 @@ package sendly
 import "context"
 
 // EmbedComponent is a component an embed session may show.
-// EmbedComponentCallButton is shown disabled until calling from an embed is
-// available.
+// EmbedComponentCallButton is a phone that calls the contact from the
+// browser.
 type EmbedComponent string
 
 const (
